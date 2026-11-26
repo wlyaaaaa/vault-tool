@@ -8,7 +8,7 @@
 
 私人 Key 仓库的密文备份和回读步骤见 [Key 仓库工作流](docs/key-repository-workflow.md)。密码或必需的密钥文件丢了，就无法找回。
 
-实况接入单在 [docs/live.contract.json](docs/live.contract.json)。源码规模和更多数据按需更新：
+公开指标定义见 [docs/live.contract.json](docs/live.contract.json)。现役实况的完整接入单由 PCConfig 指向私有配套，另读本人份的外部元数据。按需生成公开指标：
 `python vault_tool.py doctor --json --live-output docs/live.snapshot.json`。
 如需本人份，另加 `--owner-live-output <私有位置的JSON> --vault-file <明确的密文文件>`；仅查外部元数据和旧日志动作前缀，不读容器。
 本人份放本机登记的私有运行目录，不能写进公开源码目录。本机沿既有每晚自检刷新外部元数据；源文件未变时静态快照保留原取数时刻。
