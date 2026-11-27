@@ -2174,21 +2174,29 @@ def hide_in_image(cover_path, payload_path, out_path):
     """
     cover = Path(cover_path).read_bytes()
     payload = Path(payload_path).read_bytes()
-    blob = cover + payload + struct.pack(">Q", len(payload)) + STEG_MAGIC
+    blob = pack_stego_image(cover, payload)
     _publish_new_stego_output(out_path, blob)
     return len(payload), len(blob)
 
 
-def extract_from_image(stego_path, out_path):
-    """从隐写图片中提取 payload 并写出。"""
-    data = Path(stego_path).read_bytes()
+def pack_stego_image(cover, payload):
+    return cover + payload + struct.pack(">Q", len(payload)) + STEG_MAGIC
+
+
+def split_stego_image(data):
+    """Separate the original cover bytes from the appended payload."""
     if len(data) < 16 or data[-8:] != STEG_MAGIC:
         raise ValueError("该文件尾部没有 Vault 隐写标记，可能不含隐藏数据。")
     plen = struct.unpack(">Q", data[-16:-8])[0]
     start = len(data) - 16 - plen
     if start < 0:
         raise ValueError("隐写数据长度异常，文件可能已损坏。")
-    payload = data[start:-16]
+    return data[:start], data[start:-16]
+
+
+def extract_from_image(stego_path, out_path):
+    """从隐写图片中提取 payload 并写出。"""
+    _, payload = split_stego_image(Path(stego_path).read_bytes())
     _publish_new_stego_output(out_path, payload)
     return len(payload)
 
