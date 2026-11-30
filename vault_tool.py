@@ -1404,8 +1404,9 @@ def write_live_snapshots(output, owner_output=None, vault_file=None, base=None):
         metrics[group + "_files"] = len(texts)
         metrics[group + "_chars"] = sum(len(re.sub(r"\s", "", t)) for t in texts)
         metrics[group + "_words"] = sum(len(re.findall(r"[\u4e00-\u9fff]|[A-Za-z0-9_]+", t)) for t in texts)
-    data = dict(v=1, inputs_sha256=hashlib.sha256("\0".join(names + groups["docs"] + groups["code"]).encode("utf-8")).hexdigest(), scope="Git 跟踪的自有 Markdown、Python、PowerShell，含测试；按需更新；字数 A 排除空白，B 按汉字和英文数字串计。设计参数不是使用记录。",
-                metrics=metrics, size=dict(docs_chars=metrics.pop("docs_chars"), code_lines=sum(len(t.splitlines()) for t in groups["code"])), artifacts=[])
+    data = dict(v=1, inputs_sha256=hashlib.sha256("\0".join(names + groups["docs"] + groups["code"]).encode("utf-8")).hexdigest(), scope="Git 跟踪的自有 Markdown、Python、PowerShell，含测试；按夜检更新；字数不计空白，词数按汉字和英文数字串计。设计参数不是使用记录。",
+                metrics=metrics, size=dict(docs_chars=metrics.pop("docs_chars"), code_chars=metrics["code_chars"],
+                                           code_lines=sum(len(t.splitlines()) for t in groups["code"])), artifacts=[])
     target = Path(output)
     previous = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
     old_at = previous.pop("at", None)
@@ -1417,7 +1418,7 @@ def write_live_snapshots(output, owner_output=None, vault_file=None, base=None):
     if not target.exists() or target.read_text(encoding="utf-8") != serialized:
         target.write_text(serialized, encoding="utf-8")
     if owner_output:
-        private = dict(v=1, at=now, scope="明确密文文件的外部元数据与旧日志动作前缀；不读容器；按需采样，尚未自动刷新。", metrics={})
+        private = dict(v=1, at=now, scope="按夜检读取指定加密文件的外部属性和旧日志动作前缀；不读取保险箱内容。", metrics={})
         values = private["metrics"]
         try:
             meta = Path(vault_file).stat()
