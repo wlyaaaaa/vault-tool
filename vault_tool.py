@@ -1173,6 +1173,24 @@ def _validate_container_kdf(kdf_id, a, b, c):
 
 def _inspect_vault_structure(path):
     with open(path, "rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        file_size = stream.tell()
+        stream.seek(0)
+        head = stream.read(7)
+        if file_size >= 16 and head not in (MAGIC_V1, MAGIC_V2, MAGIC_V3):
+            stream.seek(file_size - 16)
+            tail = stream.read(16)
+            if tail[8:] == STEG_MAGIC:
+                payload_len = struct.unpack(">Q", tail[:8])[0]
+                if 0 < payload_len <= file_size - 16:
+                    cover_len = file_size - 16 - payload_len
+                    stream.seek(cover_len)
+                    payload = stream.read(payload_len)
+                    metadata = _inspect_vault_stream(io.BytesIO(payload))
+                    metadata["image_carrier"] = True
+                    metadata["cover_bytes"] = cover_len
+                    return metadata
+        stream.seek(0)
         return _inspect_vault_stream(stream)
 
 
@@ -1323,7 +1341,7 @@ def collect_vault_info(path=None):
         else:
             kdf, kdf_params = "pbkdf2", {}
         flags = metadata["flags"] or 0
-        return {
+        result = {
             **info,
             "ok": True,
             "structure_valid": True,
@@ -1333,6 +1351,10 @@ def collect_vault_info(path=None):
             "keyfile_required": bool(flags & FLAG_KEYFILE),
             "compressed": bool(flags & FLAG_COMPRESSED) if version == 3 else False,
         }
+        if metadata.get("image_carrier"):
+            result["image_carrier"] = True
+            result["cover_bytes"] = metadata["cover_bytes"]
+        return result
     except (OSError, ValueError, struct.error):
         return {
             **info,
@@ -1801,7 +1823,8 @@ def decrypt_mode(force_no_disk=False, force_extract=False, keyfile_path=None):
     print(f"\n当前保险库格式：{_c(ver_label, _CYAN)}")
 
     with open(VAULT_FILE, "rb") as fh:
-        blob = fh.read()
+        raw = fh.read()
+    _, blob = unwrap_vault_bytes(raw)
 
     keyfile_hash = _prompt_keyfile_for_decrypt(blob, keyfile_path)
     password, plaintext, layer = _get_password_with_retry(
@@ -2195,6 +2218,13 @@ def split_stego_image(data):
     return data[:start], data[start:-16]
 
 
+def unwrap_vault_bytes(data):
+    """若输入是图片载体则分离 (cover, vault_bytes)，否则返回 (None, data)。"""
+    if data.endswith(STEG_MAGIC) and not data.startswith((MAGIC_V1, MAGIC_V2, MAGIC_V3)):
+        return split_stego_image(data)
+    return None, data
+
+
 def extract_from_image(stego_path, out_path):
     """从隐写图片中提取 payload 并写出。"""
     _, payload = split_stego_image(Path(stego_path).read_bytes())
@@ -2329,7 +2359,8 @@ def change_password_mode(keyfile_path=None):
             _err('请先明确执行旧格式迁移；改密不会隐式迁移格式。')
             return False
         _preserved_kdf_for_rewrite(metadata)
-        original = VAULT_FILE.read_bytes()
+        source = VAULT_FILE.read_bytes()
+        cover, original = unwrap_vault_bytes(source)
         key_hash = _prompt_keyfile_for_decrypt(original, keyfile_path)
         old_password, plaintext, layer = _get_password_with_retry('请输入当前密码：', original, key_hash)
         ans = input('是否更改密钥文件设置？[y/N]: ').strip().lower()
@@ -2342,8 +2373,15 @@ def change_password_mode(keyfile_path=None):
         if password == old_password:
             _info('凭据未变化，未重写密文。')
             return True
-        candidate, expected = replace_unlocked_slot(original, password, key_hash, layer, bytes(plaintext))
-        commit_ciphertext(VAULT_FILE, original, candidate, lambda value: verify_rewrite(value, password, key_hash, layer, expected))
+        new_blob, expected = replace_unlocked_slot(original, password, key_hash, layer, bytes(plaintext))
+        candidate = new_blob if cover is None else pack_stego_image(cover, new_blob)
+        def verify(value):
+            if cover is not None:
+                checked_cover, value = split_stego_image(value)
+                if checked_cover != cover:
+                    raise VaultOperationError('ciphertext_self_check_failed')
+            verify_rewrite(value, password, key_hash, layer, expected)
+        commit_ciphertext(VAULT_FILE, source, candidate, verify)
         _ok('密码修改成功，另一槽位与原 KDF 保持不变。')
         _log('PASSWD: selected content re-encrypted')
         return True
@@ -2378,7 +2416,10 @@ def vault_info():
     print(f"  修改时间：{mtime}")
 
     with open(VAULT_FILE, "rb") as fh:
-        blob = fh.read()
+        raw = fh.read()
+    cover, blob = unwrap_vault_bytes(raw)
+    if cover is not None:
+        print(f"  载体：图片隐写载体（封面 {len(cover):,} bytes + 密文 {len(blob):,} bytes）")
 
     if ver == 3:
         flags = blob[7]
