@@ -2887,7 +2887,8 @@ def reserve_edit_capacity(payload):
     """Reserve bounded room in newly created gzip slots, not in existing opaque slots."""
     if not payload.startswith(b"\x1f\x8b"):
         return payload
-    extra = max(4096, min(len(payload) // 4, 1024 * 1024))
+    extra = max(16384, min(len(payload) // 2, 1024 * 1024))
+    extra = min(extra, max(0, MAX_ARCHIVE_BYTES - len(payload)))
     return payload + b"\0" * extra
 
 
@@ -3340,6 +3341,60 @@ def replace_unlocked_slot(blob, password, keyfile_hash, layer, packed):
         ciphertext, tag = _aes_gcm('encrypt', key, nonce, inner, aad=salt + nonce)
         result = blob[:end] + salt + nonce + tag + ciphertext
     return result, expected
+
+
+def expand_unlocked_slot(blob, password, keyfile_hash, layer, packed, *,
+                         other_password=None, allow_single_layer=False):
+    """Rebuild VAULT03 with expanded slot capacity after explicit dual- or single-layer confirmation."""
+    _, _, kdf = vault_slot_layout(blob)
+    if bool(blob[7] & FLAG_KEYFILE) != bool(keyfile_hash):
+        raise VaultOperationError('keyfile_policy_conflict')
+    if layer not in (0, 1) or not packed.startswith(b'\x1f\x8b'):
+        raise VaultOperationError('unsupported_edit_format')
+    if len(packed) > MAX_ARCHIVE_BYTES:
+        raise VaultOperationError('archive_budget_exceeded')
+    if other_password is not None:
+        try:
+            other_bytes, other_layer = _decrypt_blob(other_password, blob, keyfile_hash)
+        except ValueError:
+            raise VaultOperationError('credentials_rejected') from None
+        try:
+            if other_layer == layer:
+                raise VaultOperationError('same_slot_selected_twice')
+            visible, hidden = (packed, bytes(other_bytes)) if layer == 0 else (bytes(other_bytes), packed)
+            visible_password, hidden_password = (
+                (password, other_password) if layer == 0 else (other_password, password)
+            )
+        finally:
+            _secure_zero(other_bytes)
+        if layer == 0:
+            visible = reserve_edit_capacity(visible)
+        hidden_target = len(hidden) + max(4096, min(len(hidden) // 4, 1024 * 1024))
+        bucket = _bucket_size(93 + len(visible))
+        available_hidden = bucket - (93 + len(visible)) - 68
+        while available_hidden < hidden_target:
+            if not visible.startswith(b'\x1f\x8b'):
+                raise VaultOperationError('unsupported_edit_format')
+            if bucket <= 64 * 1024 * 1024:
+                bump = max(bucket // 2 - (93 + len(visible)) + 1, 4096)
+            else:
+                bump = max(hidden_target - available_hidden, 65536)
+            visible += b'\0' * bump
+            if len(visible) > MAX_ARCHIVE_BYTES:
+                raise VaultOperationError('archive_budget_exceeded')
+            bucket = _bucket_size(93 + len(visible))
+            available_hidden = bucket - (93 + len(visible)) - 68
+        result = _pack_vault_v3(
+            hidden_password, hidden,
+            decoy_password=visible_password, decoy_plaintext=visible,
+            keyfile_hash=keyfile_hash, kdf=kdf,
+        )
+        return result, [(visible_password, 0, visible), (hidden_password, 1, hidden)]
+    if not allow_single_layer:
+        raise VaultOperationError('slot_capacity_exceeded')
+    expanded = reserve_edit_capacity(packed)
+    result = _pack_vault_v3(password, expanded, keyfile_hash=keyfile_hash, kdf=kdf)
+    return result, [(password, 0, expanded)]
 
 
 def verify_rewrite(blob, password, keyfile_hash, layer, expected):
