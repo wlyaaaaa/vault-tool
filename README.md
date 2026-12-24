@@ -8,6 +8,10 @@
 
 私人 Key 仓库的密文备份和回读步骤见 [Key 仓库工作流](docs/key-repository-workflow.md)。密码或必需的密钥文件丢了，就无法找回。
 
+**图片载体。** 用 `python vault_tool.py info --vault-file "图片路径"` 查看结构，或把 `info` 换成 `assess` 评估风险，都不用先提取密文。检查通过不代表密码可用。`decrypt --no-disk` 和 `passwd` 只读取脚本旁的 `vault.enc`，不接受 `--vault-file`。这个文件本身可以是图片载体；改密仅支持 VAULT03，保留原封面和另一槽的密文。
+
+**VAULT03 编辑扩容。** 本地编辑程序可在槽位容量不足时调用 `expand_unlocked_slot`：确认只有一层时显式指定 `allow_single_layer=True`；要保留两层，须用另一层的密码验证并一起重建。命令行没有原地扩容选项；对普通密文库可用 `python vault_tool.py rebuild --out "新文件路径"` 生成经验证的副本，原库保留。
+
 公开指标定义见 [docs/live.contract.json](docs/live.contract.json)。现役实况的完整接入单由 PCConfig 指向私有配套，另读本人份的外部元数据。按需生成公开指标：
 `python vault_tool.py doctor --json --live-output docs/live.snapshot.json`。
 如需本人份，另加 `--owner-live-output <私有位置的JSON> --vault-file <明确的密文文件>`；仅查外部元数据和旧日志动作前缀，不读容器。
