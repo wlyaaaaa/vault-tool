@@ -1454,7 +1454,7 @@ def write_live_snapshots(output, owner_output=None, vault_file=None, base=None, 
     if not target.exists() or target.read_text(encoding="utf-8") != serialized:
         target.write_text(serialized, encoding="utf-8")
     if owner_output:
-        private = dict(v=1, at=now, scope="按夜检读取指定加密文件的外部属性和旧日志动作前缀；不读取保险箱内容。", metrics={})
+        private = dict(v=1, at=now, scope="每晚检查文件是否存在、大小和改动时间，并按旧日志统计操作次数，不打开保险箱。", metrics={})
         values = private["metrics"]
         local = _live_file(live_carrier or vault_file)
         if live_carrier:
