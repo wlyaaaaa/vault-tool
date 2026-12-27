@@ -1397,7 +1397,20 @@ def collect_doctor_info(base=None, vault_file=None):
     }
 
 
-def write_live_snapshots(output, owner_output=None, vault_file=None, base=None):
+def _live_file(path):
+    try:
+        meta = Path(path).stat()
+        if stat.S_ISREG(meta.st_mode):
+            return dict(text=f"在，{meta.st_size / 1024:g} KB", exists=True, bytes=meta.st_size,
+                        modified=datetime.fromtimestamp(meta.st_mtime, timezone.utc).isoformat())
+    except FileNotFoundError:
+        return dict(text="不在", exists=False, bytes=None, modified=None)
+    except OSError:
+        pass
+    return dict(error="文件元数据不可读或不是普通文件", modified=None)
+
+
+def write_live_snapshots(output, owner_output=None, vault_file=None, base=None, *, live_carrier=None):
     """On-demand public source counts; optional private stat/log-prefix summary, never vault bytes."""
     if owner_output and not vault_file:
         raise ValueError("owner live output requires an explicit --vault-file")
@@ -1406,7 +1419,8 @@ def write_live_snapshots(output, owner_output=None, vault_file=None, base=None):
         raise ValueError("owner live output must stay outside the public source tree and public output")
     if any(Path(p).suffix.lower() != ".json" for p in (output, owner_output) if p):
         raise ValueError("live outputs must be JSON files")
-    if vault_file and Path(vault_file).resolve() in {Path(p).resolve() for p in (output, owner_output) if p}:
+    if any(Path(src).resolve() == Path(dst).resolve() for src in (vault_file, live_carrier) if src
+           for dst in (output, owner_output) if dst):
         raise ValueError("live output must not replace its vault input")
     now = datetime.now(timezone.utc).isoformat()
     names = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).decode("utf-8").split("\0")[:-1]
@@ -1442,16 +1456,14 @@ def write_live_snapshots(output, owner_output=None, vault_file=None, base=None):
     if owner_output:
         private = dict(v=1, at=now, scope="按夜检读取指定加密文件的外部属性和旧日志动作前缀；不读取保险箱内容。", metrics={})
         values = private["metrics"]
-        try:
-            meta = Path(vault_file).stat()
-            if not stat.S_ISREG(meta.st_mode):
-                raise ValueError("not_regular_file")
-            values.update(local_file=dict(text=f"在，{meta.st_size / 1024:g} KB", exists=True, bytes=meta.st_size),
-                          modified=datetime.fromtimestamp(meta.st_mtime, timezone.utc).isoformat())
-        except FileNotFoundError:
-            values.update(local_file=dict(text="不在", exists=False, bytes=None), modified=None)
-        except (OSError, ValueError):
-            values.update(local_file=None, modified=None, file_note="文件元数据不可读或不是普通文件")
+        local = _live_file(live_carrier or vault_file)
+        if live_carrier:
+            local.update(kind="image", standalone=_live_file(vault_file))
+        values.update(local_file=local, modified=local.pop("modified"))
+        if "error" in local:
+            values["file_note"] = local["error"]
+            if not live_carrier:
+                values["local_file"] = None
         try:
             log = Path(vault_file).parent / "vault.log"
             actions = Counter(m.decode("ascii") for m in re.findall(rb"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| ([A-Z_]+):", log.read_bytes()) if m in {b"INFO", b"MIGRATE", b"ENCRYPT", b"DECRYPT", b"UPDATE", b"PASSWD", b"STEG_HIDE", b"STEG_EXTRACT"})
@@ -2715,6 +2727,7 @@ def _parse_args(argv=None):
     doctor.add_argument("--json", action="store_true", help="输出 AI-safe JSON 元数据")
     doctor.add_argument("--live-output", help="按需更新公开实况快照（只统计自有源码）")
     doctor.add_argument("--owner-live-output", help="另存本人元数据快照；须明确 --vault-file，输出保存在私有位置")
+    doctor.add_argument("--live-carrier", help="实况主读数使用指定图片的外部属性；另列独立文件，旧日志位置不变")
 
     assess = sub.add_parser("assess", help="AI-safe 风险评估（不解密）")
     assess.add_argument("--json", action="store_true", help="输出 AI-safe JSON 元数据")
@@ -2843,7 +2856,7 @@ def main(argv=None):
             if args.owner_live_output and not args.live_output:
                 raise ValueError("--owner-live-output requires --live-output")
             if args.live_output:
-                write_live_snapshots(args.live_output, args.owner_live_output, args.vault_file)
+                write_live_snapshots(args.live_output, args.owner_live_output, args.vault_file, live_carrier=args.live_carrier)
             data = collect_doctor_info(vault_file=args.vault_file)
             if args.json:
                 _print_json(data)

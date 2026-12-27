@@ -14,6 +14,6 @@
 
 公开指标定义见 [docs/live.contract.json](docs/live.contract.json)。现役实况的完整接入单由 PCConfig 指向私有配套，另读本人份的外部元数据。按需生成公开指标：
 `python vault_tool.py doctor --json --live-output docs/live.snapshot.json`。
-如需本人份，另加 `--owner-live-output <私有位置的JSON> --vault-file <明确的密文文件>`；仅查外部元数据和旧日志动作前缀，不读容器。
+如需本人份，另加 `--owner-live-output <私有位置的JSON> --vault-file <明确的密文文件>`。使用图片保存保险箱时，加 `--live-carrier <图片路径>`，实况主读数取该图片的大小和改动时间，另列独立文件的状态，旧日志仍取自独立文件目录。图片缺失时不拿独立文件替代。快照只查外部属性和旧日志动作前缀，不解密。
 本人份放本机登记的私有运行目录，不能写进公开源码目录。本机沿既有每晚自检刷新外部元数据；源文件未变时静态快照保留原取数时刻。
 相关验证：`python -m unittest discover -v`；`pwsh -NoProfile -File scripts/Test-Publish-KeyVaultToGitHub.ps1`（均使用虚构数据）。
