@@ -1010,7 +1010,7 @@ class TestDecoyFlow(_FlowBase):
         vault_tool.DECOY_SOURCE_DIR.mkdir(parents=True)
         (vault_tool.DECOY_SOURCE_DIR / "fake.txt").write_text("FAKE", encoding="utf-8")
         self.run_with(lambda: vault_tool.setup_decoy_mode(),
-                      ["realpw", "decoypw", "decoypw"], [])
+                      ["realpw", "decoypw", "decoypw"], ["REPLACE"])
         self.assertIn("real.txt", self.names_in_vault("realpw"))
         self.assertIn("fake.txt", self.names_in_vault("decoypw"))
         self.assertTrue(vault_tool.DECOY_SOURCE_DIR.exists())
@@ -1062,7 +1062,7 @@ class TestKdfPreservationFlow(_FlowBase):
                 vault_tool.DECOY_SOURCE_DIR.mkdir(parents=True, exist_ok=True)
                 (vault_tool.DECOY_SOURCE_DIR / "decoy.txt").write_text("DECOY", encoding="utf-8")
                 self.run_with(lambda: vault_tool.setup_decoy_mode(),
-                              ["real", "decoy", "decoy"], [])
+                              ["real", "decoy", "decoy"], ["REPLACE"])
                 self.assertEqual(self._metadata_kdf(), kdf)
                 real_plaintext, real_layer = vault_tool._decrypt_blob(
                     "real", vault_tool.VAULT_FILE.read_bytes())
