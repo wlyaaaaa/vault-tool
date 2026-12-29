@@ -36,6 +36,27 @@ class ReadOnlyDiagnosticsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 vault_tool.write_live_snapshots(public, vault, vault, root)
 
+    def test_live_snapshot_recovers_from_corrupt_or_null_size_previous(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            root.mkdir()
+            (root / "README.md").write_text("abc\n", encoding="utf-8")
+            vault = Path(folder) / "fiction.json"
+            vault.write_bytes(b"fiction")
+            public, owner = root / "live.json", Path(folder) / "owner.json"
+            for bad in ('{"v":1,', '{"size":null}', 'null'):
+                public.write_text(bad, encoding="utf-8")
+                with mock.patch.object(vault_tool.subprocess, "check_output", return_value=b"README.md\0"):
+                    vault_tool.write_live_snapshots(public, owner, vault, root)
+                data = json.loads(public.read_text(encoding="utf-8"))
+                self.assertEqual(data["metrics"]["tracked_files"], 1)
+                self.assertTrue(owner.is_file())
+                self.assertEqual(list(root.glob("*.tmp")), [])
+                self.assertEqual(list(Path(folder).glob("*.tmp")), [])
+
     def test_all_diagnostic_formats_skip_mutation_hooks(self):
         for command in ("info", "doctor", "assess", "plan"):
             for json_output in (False, True):

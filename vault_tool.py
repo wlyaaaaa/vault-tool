@@ -1578,16 +1578,39 @@ def write_live_snapshots(output, owner_output=None, vault_file=None, base=None, 
     data = dict(v=1, inputs_sha256=hashlib.sha256("\0".join(names + groups["docs"] + groups["code"]).encode("utf-8")).hexdigest(), scope="Git 跟踪的自有 Markdown、Python、PowerShell，含测试；按夜检更新；字数不计空白，词数按汉字和英文数字串计。设计参数不是使用记录。",
                 metrics=metrics, size=dict(docs_chars=metrics.pop("docs_chars"), code_chars=metrics["code_chars"],
                                            code_lines=sum(len(t.splitlines()) for t in groups["code"])), artifacts=[])
+    def _atomic_write_text(dest: Path, text: str) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+
     target = Path(output)
-    previous = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    previous = {}
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                previous = loaded
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            previous = {}
     old_at = previous.pop("at", None)
-    previous.get("size", {}).pop("at", None)
-    at = old_at if previous == data and old_at else now
+    prev_size = previous.get("size")
+    if isinstance(prev_size, dict):
+        prev_size.pop("at", None)
+    at = old_at if previous == data and isinstance(old_at, str) and old_at else now
     data["at"] = data["size"]["at"] = at
-    target.parent.mkdir(parents=True, exist_ok=True)
     serialized = "{\n" + ",\n".join("  " + json.dumps(k) + ": " + json.dumps(v, ensure_ascii=False) for k, v in data.items()) + "\n}\n"
-    if not target.exists() or target.read_text(encoding="utf-8") != serialized:
-        target.write_text(serialized, encoding="utf-8")
+    existing_text = None
+    if target.exists():
+        try:
+            existing_text = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            existing_text = None
+    if existing_text != serialized:
+        _atomic_write_text(target, serialized)
     if owner_output:
         private = dict(v=1, at=now, scope="每晚检查文件是否存在、大小和改动时间，并按旧日志统计操作次数，不打开保险箱。", metrics={})
         values = private["metrics"]
@@ -1606,9 +1629,7 @@ def write_live_snapshots(output, owner_output=None, vault_file=None, base=None, 
                           log_modified=datetime.fromtimestamp(log.stat().st_mtime, timezone.utc).isoformat())
         except OSError:
             values.update(legacy_ops=None, legacy_rows=None, log_modified=None, log_note="旧日志缺失或不可读")
-        target = Path(owner_output)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(private, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(Path(owner_output), json.dumps(private, ensure_ascii=False, indent=2) + "\n")
 
 
 def _ai_safe_contract(mode):
