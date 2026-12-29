@@ -630,39 +630,122 @@ def _pause_or_panic(prompt, panic_cb):
 
 # ───────────────────────── 剪贴板（取密码 + 自动清除） ─────────────────────────
 
+_clipboard_lock = threading.RLock()
+_clipboard_marker = None
+
+
+def _set_clipboard_data(user, kernel, fmt, data):
+    """Transfer a moveable block only on success. Windows owns it thereafter."""
+    handle = kernel.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+    if not handle:
+        return False
+    try:
+        ptr = kernel.GlobalLock(handle)
+        if not ptr:
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel.GlobalUnlock(handle)
+        if not user.SetClipboardData(fmt, handle):
+            return False
+        handle = None
+        return True
+    finally:
+        if handle:
+            kernel.GlobalFree(handle)
+
+
+def _windows_clipboard(text):
+    """An empty string requests a conditional clear, never a new clipboard item."""
+    global _clipboard_marker
+    if not text and _clipboard_marker is None:
+        return True
+    u = ctypes.WinDLL("user32")
+    k = ctypes.WinDLL("kernel32")
+    ptr = ctypes.c_void_p
+    u.OpenClipboard.argtypes = [ptr]
+    k.GlobalLock.argtypes = k.GlobalUnlock.argtypes = [ptr]
+    k.GlobalLock.restype = ptr
+    if not text:
+        fmt, marker = _clipboard_marker
+        u.GetClipboardData.argtypes = [ctypes.c_uint]
+        u.GetClipboardData.restype = ptr
+        k.GlobalSize.argtypes = [ptr]
+        k.GlobalSize.restype = ctypes.c_size_t
+        for attempt in range(6):
+            if u.OpenClipboard(None):
+                break
+            if attempt < 5:
+                time.sleep(0.02)
+        else:
+            return False
+        try:
+            # Inspect only our random marker, never another application's text.
+            handle = u.GetClipboardData(fmt)
+            if handle and k.GlobalSize(handle) >= len(marker):
+                address = k.GlobalLock(handle)
+                if not address:
+                    return False
+                try:
+                    ours = ctypes.string_at(address, len(marker)) == marker
+                finally:
+                    k.GlobalUnlock(handle)
+                if ours and not u.EmptyClipboard():
+                    return False
+            _clipboard_marker = None
+            return True
+        finally:
+            u.CloseClipboard()
+
+    u.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    exclude = u.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+    history = u.RegisterClipboardFormatW("CanIncludeInClipboardHistory")
+    if not exclude or not history:
+        return False
+    # Windows accepts arbitrary bytes in the exclusion format. Use a per-copy
+    # marker so another copy (even of identical text) survives our cleanup.
+    marker = secrets.token_bytes(16)
+    data = text.encode("utf-16-le") + b"\0\0"
+    k.GlobalAlloc.restype = ptr
+    k.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    k.GlobalFree.argtypes = [ptr]
+    k.GlobalFree.restype = ptr
+    u.SetClipboardData.argtypes = [ctypes.c_uint, ptr]
+    u.SetClipboardData.restype = ptr
+    # EmptyClipboard needs a non-NULL owner for SetClipboardData. HWND_MESSAGE
+    # creates a message-only window even when there is no console window.
+    u.CreateWindowExW.restype = ptr
+    u.DestroyWindow.argtypes = [ptr]
+    owner = u.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, ptr(-3), None, None, None)
+    if not owner:
+        return False
+    try:
+        if not u.OpenClipboard(owner):
+            return False
+        try:
+            if not u.EmptyClipboard():
+                return False
+            _clipboard_marker = None
+            # Only publish CF_UNICODETEXT (13) after both exclusions succeed.
+            for fmt, block in ((exclude, marker), (history, b"\0" * 4), (13, data)):
+                if not _set_clipboard_data(u, k, fmt, block):
+                    u.EmptyClipboard()
+                    return False
+            _clipboard_marker = (exclude, marker)
+            return True
+        finally:
+            u.CloseClipboard()
+    finally:
+        u.DestroyWindow(owner)
+
+
 def _copy_to_clipboard(text):
     """复制文本到系统剪贴板。成功返回 True。"""
     if _IS_WINDOWS:
         try:
-            u32 = ctypes.WinDLL("user32")
-            k32 = ctypes.WinDLL("kernel32")
-            CF_UNICODETEXT = 13
-            GMEM_MOVEABLE = 0x0002
-            data = text.encode("utf-16-le") + b"\x00\x00"
-            k32.GlobalAlloc.restype = ctypes.c_void_p
-            k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
-            k32.GlobalLock.restype = ctypes.c_void_p
-            k32.GlobalLock.argtypes = [ctypes.c_void_p]
-            k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-            u32.OpenClipboard.argtypes = [ctypes.c_void_p]
-            u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-            u32.SetClipboardData.restype = ctypes.c_void_p
-            h = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-            if not h:
-                return False
-            ptr = k32.GlobalLock(h)
-            ctypes.memmove(ptr, data, len(data))
-            k32.GlobalUnlock(h)
-            if not u32.OpenClipboard(None):
-                return False
-            try:
-                u32.EmptyClipboard()
-                if not u32.SetClipboardData(CF_UNICODETEXT, ctypes.c_void_p(h)):
-                    return False
-                # 所有权已移交剪贴板，不要再 free h
-            finally:
-                u32.CloseClipboard()
-            return True
+            with _clipboard_lock:
+                return _windows_clipboard(text)
         except Exception:
             return False
     # macOS / Linux
@@ -677,11 +760,19 @@ def _copy_to_clipboard(text):
     return False
 
 
+def _clear_owned_clipboard():
+    if _IS_WINDOWS and _clipboard_marker is not None and not _copy_to_clipboard(""):
+        _warn("剪贴板暂时无法清除，请检查本次复制的内容是否仍在。")
+
+
 def _clear_clipboard_later(seconds):
-    """后台守护线程：到点把剪贴板清空（程序若已退出则不保证）。"""
+    """An earlier timeout must not clear a subsequent copy."""
+    marker = _clipboard_marker
     def worker():
         time.sleep(seconds)
-        _copy_to_clipboard("")
+        with _clipboard_lock:
+            if marker is _clipboard_marker:
+                _copy_to_clipboard("")
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -1021,6 +1112,7 @@ def _pack_vault_v3(real_password, real_plaintext, *,
       - 隐藏层明文 = 真实长度(8) + 真实数据 + 随机填充，整体加密；尾部因此被占满，
         与"纯随机填充"在密文上不可区分。
       - 若提供 decoy_*：slot0=诱饵、slot1=真实（隐藏）；否则 slot0=真实、slot1=纯随机。
+      - VAULT03 的 slot1 AAD 固定为 salt1 + nonce1，读写和单槽更新都须沿用此格式。
     """
     if kdf is None:
         kdf = (1, SCRYPT_N, SCRYPT_R, SCRYPT_P)
@@ -1897,6 +1989,7 @@ def _view_in_memory(plaintext):
     print(_c("\n🛡️  不落盘安全查看模式：明文不写入硬盘\n", _GREEN))
 
     def panic():
+        _clear_owned_clipboard()
         _clear_terminal()
         _secure_zero(plaintext)
         secure_delete_dir(DECRYPTED_DIR)
@@ -1925,10 +2018,13 @@ def _view_in_memory(plaintext):
             except Exception:
                 _err("无法读取该文件内容。")
                 return
+            if not content:
+                _warn("文本文件为空，剪贴板未改动。")
+                return
             if _copy_to_clipboard(content):
                 _clear_clipboard_later(CLIPBOARD_CLEAR_SECONDS)
-                _ok(f"已复制 {m.name} 到剪贴板，"
-                    f"{CLIPBOARD_CLEAR_SECONDS} 秒后自动清除（请勿在此前关闭程序）。")
+                expiry = "或退出时自动清除。" if _IS_WINDOWS else "自动清除（请勿在此前关闭程序）。"
+                _ok(f"已复制 {m.name} 到剪贴板，{CLIPBOARD_CLEAR_SECONDS} 秒后{expiry}")
             else:
                 _err("复制失败：当前环境无法访问剪贴板。")
 
@@ -2017,6 +2113,7 @@ def _extract_to_folder(plaintext, name_filter=None):
             secure_delete_dir(DECRYPTED_DIR)
 
     def panic():
+        _clear_owned_clipboard()
         cleanup()
         _secure_zero(plaintext)
         _clear_terminal()
@@ -2110,7 +2207,7 @@ def setup_decoy_mode(keyfile_path=None):
         return False
 
     try:
-        metadata = _inspect_vault_structure(VAULT_FILE)
+        source, cover, blob, metadata = _read_vault_for_rewrite()
         target_kdf = _preserved_kdf_for_rewrite(metadata)
     except (OSError, ValueError, struct.error) as e:
         _err(f"无法保留当前保险库的 KDF（{e}）；未改动原库。")
@@ -2119,9 +2216,6 @@ def setup_decoy_mode(keyfile_path=None):
     print(_c(
         "\n原理：生成一个双层容器。被胁迫时你交出『诱饵密码』，对方解出一组\n"
         "看似合理的假文件；你的真实数据在另一层，容器不记录其存在标志；不保证日志、历史或多次快照下不可识别。\n", _GREY))
-
-    with open(VAULT_FILE, "rb") as fh:
-        blob = fh.read()
 
     keyfile_hash = _prompt_keyfile_for_decrypt(blob, keyfile_path)
 
@@ -2179,11 +2273,11 @@ def setup_decoy_mode(keyfile_path=None):
             _err(f"双层自检失败（{e}），已中止，未改动原库。")
             return False
         # Both source and prior ciphertext are retained. Never replace a prior backup.
-        backup = preserve_ciphertext_backup(VAULT_FILE, blob)
+        backup = preserve_ciphertext_backup(VAULT_FILE, source)
         def verify(value):
             verify_rewrite(value, real_password, keyfile_hash, 1, bytes(real_plaintext))
             verify_rewrite(value, decoy_password, keyfile_hash, 0, bytes(decoy_plaintext))
-        commit_ciphertext(VAULT_FILE, blob, new_blob, verify)
+        _commit_vault(VAULT_FILE, source, cover, new_blob, verify)
 
         _ok(f"诱饵已设置！新库 {len(new_blob)/1024:.1f} KB（VAULT03 双层）")
         print(_c("\n  记住：", _BOLD))
@@ -2235,6 +2329,27 @@ def unwrap_vault_bytes(data):
     if data.endswith(STEG_MAGIC) and not data.startswith((MAGIC_V1, MAGIC_V2, MAGIC_V3)):
         return split_stego_image(data)
     return None, data
+
+
+def _read_vault_for_rewrite():
+    """Use one snapshot for the envelope, credentials, KDF and change check."""
+    source = VAULT_FILE.read_bytes()
+    cover, blob = unwrap_vault_bytes(source)
+    return source, cover, blob, _inspect_vault_stream(io.BytesIO(blob))
+
+
+def _commit_vault(path, original, cover, payload, verify):
+    """Compare and replace whole files, verifying the cover and inner vault on readback."""
+    if cover is None:
+        return commit_ciphertext(path, original, payload, verify)
+
+    def verify_image(value):
+        checked_cover, blob = split_stego_image(value)
+        if checked_cover != cover:
+            raise VaultOperationError('ciphertext_self_check_failed')
+        verify(blob)
+
+    return commit_ciphertext(path, original, pack_stego_image(cover, payload), verify_image)
 
 
 def extract_from_image(stego_path, out_path):
@@ -2307,7 +2422,7 @@ def migrate_mode(keyfile_path=None):
     _banner("⬆️  升级加密方案（→ VAULT03，明文不落盘）")
 
     try:
-        metadata = _inspect_vault_structure(VAULT_FILE)
+        source, cover, blob, metadata = _read_vault_for_rewrite()
         target_kdf = _preserved_kdf_for_rewrite(metadata)
     except (OSError, ValueError, struct.error) as e:
         _err(f"无法保留当前保险库的 KDF（{e}）；未改动原库。")
@@ -2317,16 +2432,13 @@ def migrate_mode(keyfile_path=None):
         _info("当前保险库已是最新格式（VAULT03），无需升级。")
         return True
 
-    with open(VAULT_FILE, "rb") as fh:
-        blob = fh.read()
-
     password, plaintext, _ = _get_password_with_retry("请输入现有密码：", blob)
     lock = _lock_pages(plaintext)
 
     try:
         keyfile_hash = _prompt_keyfile_for_encrypt(keyfile_path)
 
-        backup = preserve_ciphertext_backup(VAULT_FILE, blob)
+        backup = preserve_ciphertext_backup(VAULT_FILE, source)
         print(_c(f"📦 已备份旧库到：{backup.name}", _GREY))
 
         print(_c("⏳ 用 VAULT03（内存硬 KDF + AES-256-GCM）重新加密 ...", _GREY))
@@ -2344,8 +2456,8 @@ def migrate_mode(keyfile_path=None):
             _err("升级自检失败，原库未改动，恢复副本保留。")
             return False
 
-        commit_ciphertext(VAULT_FILE, blob, new_blob,
-                          lambda value: verify_rewrite(value, password, keyfile_hash, 0, bytes(plaintext)))
+        _commit_vault(VAULT_FILE, source, cover, new_blob,
+                      lambda value: verify_rewrite(value, password, keyfile_hash, 0, bytes(plaintext)))
         _ok(f"升级完成！新格式 VAULT03（{len(new_blob)/1024:.1f} KB）")
         print(_c(f"   确认新库可正常解密后，可手动删除备份：{backup.name}", _GREY))
         _log(f"MIGRATE: V{ver} -> V3")
@@ -2366,13 +2478,11 @@ def change_password_mode(keyfile_path=None):
         return False
     plaintext = None
     try:
-        metadata = _inspect_vault_structure(VAULT_FILE)
+        source, cover, original, metadata = _read_vault_for_rewrite()
         if metadata['version'] != 3:
             _err('请先明确执行旧格式迁移；改密不会隐式迁移格式。')
             return False
         _preserved_kdf_for_rewrite(metadata)
-        source = VAULT_FILE.read_bytes()
-        cover, original = unwrap_vault_bytes(source)
         key_hash = _prompt_keyfile_for_decrypt(original, keyfile_path)
         old_password, plaintext, layer = _get_password_with_retry('请输入当前密码：', original, key_hash)
         ans = input('是否更改密钥文件设置？[y/N]: ').strip().lower()
@@ -2386,14 +2496,8 @@ def change_password_mode(keyfile_path=None):
             _info('凭据未变化，未重写密文。')
             return True
         new_blob, expected = replace_unlocked_slot(original, password, key_hash, layer, bytes(plaintext))
-        candidate = new_blob if cover is None else pack_stego_image(cover, new_blob)
-        def verify(value):
-            if cover is not None:
-                checked_cover, value = split_stego_image(value)
-                if checked_cover != cover:
-                    raise VaultOperationError('ciphertext_self_check_failed')
-            verify_rewrite(value, password, key_hash, layer, expected)
-        commit_ciphertext(VAULT_FILE, source, candidate, verify)
+        _commit_vault(VAULT_FILE, source, cover, new_blob,
+                      lambda value: verify_rewrite(value, password, key_hash, layer, expected))
         _ok('密码修改成功，另一槽位与原 KDF 保持不变。')
         _log('PASSWD: selected content re-encrypted')
         return True
@@ -2482,7 +2586,7 @@ def vault_info():
 
 def _find_backups():
     files = set()
-    for pattern in ('vault.enc.bak', 'vault.enc.pwbak', 'vault.enc.replaced.*.enc',
+    for pattern in ('vault.enc.bak', 'vault.enc.v1bak', 'vault.enc.pwbak', 'vault.enc.replaced.*.enc',
                     'vault.enc.recovery.*.enc', '.vault.enc.*.rollback.enc'):
         files.update(BASE.glob(pattern))
     return sorted(p for p in files if p.is_file() and not p.is_symlink())
@@ -2518,19 +2622,20 @@ def clean_backups_mode():
 def add_files_mode(keyfile_path=None):
     """Merge in memory; never decrypt an existing vault into the source folder."""
     _check_platform()
-    SOURCE_DIR.mkdir(exist_ok=True)
-    original = VAULT_FILE.read_bytes() if VAULT_FILE.exists() else None
-    plaintext = None
-    selected = []
-    if any(SOURCE_DIR.iterdir()):
-        selected.extend(sorted(SOURCE_DIR.iterdir()))
+    source = cover = original = plaintext = None
     try:
-        if original is not None:
+        if VAULT_FILE.exists():
+            source, cover, original, metadata = _read_vault_for_rewrite()
+            if metadata['version'] != 3:
+                _err('添加文件需要 VAULT03，请先用 migrate 升级旧库。')
+                return False
             if input('在当前密码对应内容中合并文件？[Y/n]: ').strip().lower() not in ('', 'y', 'yes'):
                 _info('已取消；整体重建请使用 encrypt 或 rebuild，新副本不会删除原库。')
                 return False
             key_hash = _prompt_keyfile_for_decrypt(original, keyfile_path)
             password, plaintext, layer = _get_password_with_retry('请输入现有库密码：', original, key_hash)
+        SOURCE_DIR.mkdir(exist_ok=True)
+        selected = sorted(SOURCE_DIR.iterdir())
         while True:
             line = input('添加路径（一行一个，回车结束）：').strip().strip('"').strip("'")
             if not line:
@@ -2563,7 +2668,8 @@ def add_files_mode(keyfile_path=None):
                     archive.addfile(member, io.BytesIO(content) if content is not None else None)
             packed = gzip.compress(buffer.getvalue(), mtime=0)
             candidate, expected = replace_unlocked_slot(original, password, key_hash, layer, packed)
-        commit_ciphertext(VAULT_FILE, original, candidate, lambda value: verify_rewrite(value, password, key_hash, layer, expected))
+        _commit_vault(VAULT_FILE, source, cover, candidate,
+                      lambda value: verify_rewrite(value, password, key_hash, layer, expected))
         _ok(f'已添加/合并 {count} 个文件；原件保留，未解锁槽位保留。')
         return True
     except (ValueError, OSError, tarfile.TarError) as exc:
@@ -2811,6 +2917,13 @@ def _print_plan(data):
 
 
 def main(argv=None):
+    try:
+        return _run_cli(argv)
+    finally:
+        _clear_owned_clipboard()
+
+
+def _run_cli(argv):
     # Windows 控制台可能使用 GBK 编码，emoji 会导致 UnicodeEncodeError
     _configure_stdio()
 
@@ -3349,7 +3462,7 @@ def preserve_ciphertext_backup(path, original):
     if backup.exists():
         backup = path.with_name(path.name + ".recovery." + secrets.token_hex(6) + ".enc")
     commit_ciphertext(backup, None, original,
-                      lambda value: _inspect_vault_stream(io.BytesIO(value)))
+                      lambda value: _inspect_vault_stream(io.BytesIO(unwrap_vault_bytes(value)[1])))
     return backup
 
 
@@ -3400,6 +3513,8 @@ def replace_unlocked_slot(blob, password, keyfile_hash, layer, packed):
 def expand_unlocked_slot(blob, password, keyfile_hash, layer, packed, *,
                          other_password=None, allow_single_layer=False):
     """Rebuild VAULT03 with expanded slot capacity after explicit dual- or single-layer confirmation."""
+    if layer == 1 and other_password is None:
+        raise VaultOperationError('other_password_required_for_hidden_slot')
     _, _, kdf = vault_slot_layout(blob)
     if bool(blob[7] & FLAG_KEYFILE) != bool(keyfile_hash):
         raise VaultOperationError('keyfile_policy_conflict')
@@ -3708,7 +3823,7 @@ def rebuild_mode(output_path, keyfile_path=None, added_inputs=None):
     """Create an explicitly selected credential/capacity copy, never replace its source."""
     first = second = None
     try:
-        original = VAULT_FILE.read_bytes()
+        source, cover, original, metadata = _read_vault_for_rewrite()
         output = _reject_reparse_chain(output_path)
         if output.exists() or not output.parent.is_dir():
             _err('需要新的、父目录存在的输出文件。')
@@ -3744,7 +3859,6 @@ def rebuild_mode(output_path, keyfile_path=None, added_inputs=None):
         new_password = _read_password_twice('新副本中本次内容的密码：', '确认新密码：')
         if not new_password:
             return False
-        metadata = _inspect_vault_structure(VAULT_FILE)
         kdf = _preserved_kdf_for_rewrite(metadata) or _get_kdf_params()
         checks = []
         if second is None:
@@ -3771,9 +3885,9 @@ def rebuild_mode(output_path, keyfile_path=None, added_inputs=None):
         def verify(value):
             for password, layer, expected in checks:
                 verify_rewrite(value, password, new_key, layer, expected)
-        if VAULT_FILE.read_bytes() != original:
+        if VAULT_FILE.read_bytes() != source:
             raise VaultOperationError('vault_changed')
-        commit_ciphertext(output, None, candidate, verify)
+        _commit_vault(output, None, cover, candidate, verify)
         _ok('新副本已写回验证；原库未替换：' + str(output))
         return True
     except (ValueError, OSError, tarfile.TarError) as exc:
