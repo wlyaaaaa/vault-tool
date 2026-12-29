@@ -3501,10 +3501,45 @@ def _replace_unchanged(staged, path, expected):
             raise VaultOperationError('vault_changed', str(displaced))
         displaced.unlink()
     except BaseException as exc:
-        if displaced.exists():
-            exc.conflict_copy = str(displaced)
-            _err(f'替换时的文件版本未通过核对，已保留在：{displaced}')
+        # A second interrupt during the probe must not hide the first one
+        # or the only location of the displaced version.
+        failure = exc
+        try:
+            present = displaced.exists()
+        except BaseException as probe_error:
+            present = None
+            if isinstance(exc, Exception) and not isinstance(probe_error, Exception):
+                failure = probe_error
+        if not present:
+            # exists() may also return False on a filesystem access error.
+            try:
+                displaced.stat()
+                present = True
+            except FileNotFoundError:
+                pass
+            except BaseException as status_error:
+                present = None
+                if isinstance(failure, Exception) and not isinstance(status_error, Exception):
+                    failure = status_error
+        if present is not False:
+            failure.conflict_copy = str(displaced)
+            failure.conflict_copy_pending = present is None
+            if present:
+                _err(f'替换时的文件版本未通过核对，已保留在：{displaced}')
+            else:
+                _err(f'无法确认冲突副本是否存在，待核对路径：{displaced}')
+        if failure is not exc:
+            raise failure from None
         raise
+
+
+def _with_conflict_copy(failure, *causes):
+    for cause in causes:
+        if getattr(cause, 'conflict_copy', None):
+            failure.conflict_copy = cause.conflict_copy
+            failure.conflict_copy_pending = getattr(cause, 'conflict_copy_pending', False)
+            break
+    return failure
 
 
 def commit_ciphertext(path, original, candidate, verify):
@@ -3565,12 +3600,11 @@ def commit_ciphertext(path, original, candidate, verify):
                     if isinstance(failure, Exception):
                         failure = VaultOperationError('rollback_failed')
                     failure.recovery_copy = str(backup)
-                    failure.conflict_copy = (getattr(rollback_error, 'conflict_copy', None)
-                                             or getattr(exc, 'conflict_copy', None))
-                    raise failure from None
+                    raise _with_conflict_copy(failure, rollback_error, exc) from None
             if not isinstance(exc, Exception) or isinstance(exc, VaultOperationError):
                 raise
-            raise VaultOperationError('output_exists' if isinstance(exc, FileExistsError) else 'save_failed') from None
+            code = 'output_exists' if isinstance(exc, FileExistsError) else 'save_failed'
+            raise _with_conflict_copy(VaultOperationError(code), exc) from None
         finally:
             if protect_backup:
                 _err(f'无法确认原库已恢复，完整旧库保留在：{backup}')

@@ -224,6 +224,80 @@ class CarrierTests(test_vault_tool._FlowBase):
             self.assertEqual((self.tmp / path).read_bytes(), expected)
             self.assertTrue(any(path in call.args[0] for call in error.call_args_list))
 
+    def test_save_failed_exposes_conflict_after_first_read_is_busy(self):
+        old = self.save(self.dual())
+        other = v.pack_stego_image(b"external", self.dual())
+        replace = v._replace_with_backup
+        read = type(v.VAULT_FILE).read_bytes
+        saved = []
+        blocked = False
+
+        def race(staged, path, displaced):
+            if staged.name.endswith(".pending.enc"):
+                path.write_bytes(other)
+                saved.append(displaced)
+            replace(staged, path, displaced)
+
+        def busy(path):
+            nonlocal blocked
+            if not blocked and saved and path == saved[0]:
+                blocked = True
+                failure = PermissionError("synthetic sharing violation")
+                failure.winerror = 32
+                raise failure
+            return read(path)
+
+        with mock.patch.object(v, "_replace_with_backup", race), mock.patch.object(v, "_err"), \
+             mock.patch.object(type(v.VAULT_FILE), "read_bytes", busy), self.assertRaises(v.VaultOperationError) as caught:
+            v._commit_vault(v.VAULT_FILE, old, self.cover, self.dual(), lambda data: None)
+        self.assertTrue(blocked)
+        self.assertEqual(caught.exception.code, "save_failed")
+        self.assertIs(caught.exception.conflict_copy_pending, False)
+        self.assertEqual(v.VAULT_FILE.read_bytes(), old)
+        self.assertEqual(caught.exception.conflict_copy, str(saved[0].absolute()))
+        self.assertEqual(v.Path(caught.exception.conflict_copy).read_bytes(), other)
+
+    def test_interrupted_conflict_probe_preserves_path_and_reports_uncertainty(self):
+        replace = v._replace_with_backup
+        cls = type(v.VAULT_FILE)
+        exists, stat = cls.exists, cls.stat
+        for pending in (False, True):
+            old = self.save(self.dual())
+            other = v.pack_stego_image(b"external", self.dual())
+            saved, probes = [], []
+
+            def interrupt_save(staged, path, displaced):
+                if staged.name.endswith(".pending.enc"):
+                    path.write_bytes(other)
+                    replace(staged, path, displaced)
+                    saved.append(displaced)
+                    raise KeyboardInterrupt("first")
+                replace(staged, path, displaced)
+
+            def interrupt_probe(path):
+                if path in saved:
+                    probes.append(path)
+                    raise KeyboardInterrupt("second")
+                return exists(path)
+
+            def recheck(path, **kwargs):
+                if pending and path in saved:
+                    raise PermissionError("synthetic status unavailable")
+                return stat(path, **kwargs)
+
+            with self.subTest(pending=pending), mock.patch.object(v, "_replace_with_backup", interrupt_save), \
+                 mock.patch.object(cls, "exists", interrupt_probe), mock.patch.object(cls, "stat", recheck), \
+                 mock.patch.object(v, "_err") as error, self.assertRaises(KeyboardInterrupt) as caught:
+                v._commit_vault(v.VAULT_FILE, old, self.cover, self.dual(), lambda data: None)
+            self.assertEqual(probes, saved)
+            self.assertEqual(v.VAULT_FILE.read_bytes(), old)
+            self.assertEqual(str(caught.exception), "first")
+            self.assertEqual(caught.exception.conflict_copy, str(saved[0].absolute()))
+            self.assertEqual(v.Path(caught.exception.conflict_copy).read_bytes(), other)
+            self.assertIs(caught.exception.conflict_copy_pending, pending)
+            self.assertIn(caught.exception.conflict_copy, error.call_args.args[0])
+            self.assertEqual("待核对" in error.call_args.args[0], pending)
+
     def test_add_rejects_old_format_before_prompts_then_migration_keeps_image(self):
         original = self.save(v._pack_vault("old", b"fixture"))
         self.run_with(v.add_files_mode, [], [])
