@@ -665,10 +665,12 @@ def _windows_clipboard(text):
     k = ctypes.WinDLL("kernel32")
     ptr = ctypes.c_void_p
     u.OpenClipboard.argtypes = [ptr]
+    u.GetClipboardSequenceNumber.restype = ctypes.c_uint32
+    u.GetClipboardOwner.restype = ptr
     k.GlobalLock.argtypes = k.GlobalUnlock.argtypes = [ptr]
     k.GlobalLock.restype = ptr
     if not text:
-        fmt, marker = _clipboard_marker
+        fmt, marker, sequence, owner = _clipboard_marker
         u.GetClipboardData.argtypes = [ctypes.c_uint]
         u.GetClipboardData.restype = ptr
         k.GlobalSize.argtypes = [ptr]
@@ -681,9 +683,20 @@ def _windows_clipboard(text):
         else:
             return False
         try:
-            # Inspect only our random marker, never another application's text.
+            # Never request data from a later owner. A delayed format may block
+            # GetClipboardData even if it has the same name as our marker.
+            current = u.GetClipboardSequenceNumber()
+            if not current:
+                return False
+            if (current != sequence or u.GetClipboardOwner() not in (None, 0, owner)
+                    or not u.IsClipboardFormatAvailable(fmt)):
+                _clipboard_marker = None
+                return True
             handle = u.GetClipboardData(fmt)
-            if handle and k.GlobalSize(handle) >= len(marker):
+            size = k.GlobalSize(handle) if handle else 0
+            if not size:
+                return False
+            if size >= len(marker):
                 address = k.GlobalLock(handle)
                 if not address:
                     return False
@@ -732,10 +745,19 @@ def _windows_clipboard(text):
                 if not _set_clipboard_data(u, k, fmt, block):
                     u.EmptyClipboard()
                     return False
-            _clipboard_marker = (exclude, marker)
-            return True
+            sequence = u.GetClipboardSequenceNumber()
+            if not sequence:
+                u.EmptyClipboard()
+                return False
+            _clipboard_marker = (exclude, marker, sequence, owner)
         finally:
             u.CloseClipboard()
+        # Include any formats synthesized on close, but never adopt the
+        # sequence number of a subsequent writer once we release the clipboard.
+        closed_sequence = u.GetClipboardSequenceNumber()
+        if closed_sequence and closed_sequence != sequence and u.GetClipboardOwner() == owner:
+            _clipboard_marker = (exclude, marker, closed_sequence, owner)
+        return True
     finally:
         u.DestroyWindow(owner)
 
@@ -760,9 +782,27 @@ def _copy_to_clipboard(text):
     return False
 
 
-def _clear_owned_clipboard():
-    if _IS_WINDOWS and _clipboard_marker is not None and not _copy_to_clipboard(""):
-        _warn("剪贴板暂时无法清除，请检查本次复制的内容是否仍在。")
+_CLIPBOARD_WARNING = "未能确认剪贴板已清除，请检查本次复制的内容是否仍在。"
+
+
+def _clear_owned_clipboard(*, report=True):
+    if _IS_WINDOWS and _clipboard_marker is not None:
+        if _copy_to_clipboard(""):
+            return True
+        if report:
+            _warn(_CLIPBOARD_WARNING)
+        return False
+
+
+def _finish_panic(message, clipboard_result):
+    _clear_terminal()
+    print(_c(message, _RED, _BOLD))
+    if clipboard_result is False:
+        _warn(_CLIPBOARD_WARNING)
+    elif clipboard_result:
+        _info("本次剪贴板内容已清除或已被替换。")
+    sys.stdout.flush()
+    os._exit(2)
 
 
 def _clear_clipboard_later(seconds):
@@ -772,7 +812,10 @@ def _clear_clipboard_later(seconds):
         time.sleep(seconds)
         with _clipboard_lock:
             if marker is _clipboard_marker:
-                _copy_to_clipboard("")
+                if marker is not None:
+                    _clear_owned_clipboard()
+                else:
+                    _copy_to_clipboard("")
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -1989,13 +2032,11 @@ def _view_in_memory(plaintext):
     print(_c("\n🛡️  不落盘安全查看模式：明文不写入硬盘\n", _GREEN))
 
     def panic():
-        _clear_owned_clipboard()
+        clipboard_result = _clear_owned_clipboard(report=False)
         _clear_terminal()
         _secure_zero(plaintext)
         secure_delete_dir(DECRYPTED_DIR)
-        _clear_terminal()
-        print(_c("🔥 紧急销毁完成：内存已清零、明文已清除。", _RED, _BOLD))
-        os._exit(2)
+        _finish_panic("🔥 内存已清零、临时明文已清除。", clipboard_result)
 
     with tarfile.open(fileobj=io.BytesIO(bytes(plaintext)), mode="r") as tar:
         members = [m for m in _bounded_members(tar) if m.isfile()]
@@ -2113,12 +2154,10 @@ def _extract_to_folder(plaintext, name_filter=None):
             secure_delete_dir(DECRYPTED_DIR)
 
     def panic():
-        _clear_owned_clipboard()
+        clipboard_result = _clear_owned_clipboard(report=False)
         cleanup()
         _secure_zero(plaintext)
-        _clear_terminal()
-        print(_c("🔥 紧急销毁完成：decrypted/ 已删除、内存已清零。", _RED, _BOLD))
-        os._exit(2)
+        _finish_panic("🔥 decrypted/ 已删除、内存已清零。", clipboard_result)
 
     atexit.register(cleanup)
     prev_handlers = {}
@@ -2219,15 +2258,22 @@ def setup_decoy_mode(keyfile_path=None):
 
     keyfile_hash = _prompt_keyfile_for_decrypt(blob, keyfile_path)
 
-    # 1) 真密码验证 → 取出当前真实数据
-    real_password, real_plaintext, real_layer = _get_password_with_retry(
-        "请输入真实密码（验证身份）：", blob, keyfile_hash)
-    _ok("真实密码验证通过")
-    if blob[:7] == MAGIC_V3 and real_layer == 1:
-        _warn("此库已设置过诱饵；将用你刚输入的密码作为新的真实密码重建双层。")
+    # Opening slot 0 says nothing about the presence of a second password.
+    real_password, real_plaintext, _ = _get_password_with_retry(
+        "请输入要保留的那层内容的密码：", blob, keyfile_hash)
     lock = _lock_pages(real_plaintext)
 
     try:
+        _warn("将原地重建双层库。旧库中只保留本次打开的内容，作为新库的真实层。"
+              "其他密码对应的内容不会迁入新库，可能只剩旧库备份。")
+        try:
+            confirmed = input("确认以本次打开的内容和新诱饵替换原库？输入 REPLACE，其他输入取消：")
+        except EOFError:
+            confirmed = ""
+        if confirmed.strip() != "REPLACE":
+            _info("已取消，原库未改动。")
+            return False
+
         # 2) 准备诱饵文件
         decoy_files = _collect_source_files(DECOY_SOURCE_DIR)
         if not decoy_files:
@@ -2283,8 +2329,7 @@ def setup_decoy_mode(keyfile_path=None):
         print(_c("\n  记住：", _BOLD))
         print(_c("   • 被胁迫时交出『诱饵密码』→ 该密码只打开相应内容；本工具不保证现实中的抗胁迫效果。", _GREY))
         print(_c("   • 你的真实数据用『真实密码』打开，不保证在现实胁迫或历史快照中不可识别。", _GREY))
-        print(_c(f"   • 旧库已备份为 {backup.name}，确认无误后请安全删除它"
-                 "（否则旧的单层库会暴露你曾改动过）。", _YELLOW))
+        print(_c(f"   • 请保留完整旧库备份 {backup.name}。未迁入新库的内容可能只在这份备份里。", _YELLOW))
         _log("UPDATE: verified container saved")
         return True
     finally:
@@ -2600,7 +2645,7 @@ def clean_backups_mode():
     if not backups:
         _info("没有发现备份文件，无需清理。")
         return
-    print("\n发现以下备份（确认现库可正常解密后再删）：")
+    print("\n以下备份可能含有现库没有的内容。请先确认每份备份里需要保留的内容都有其他副本。")
     total = 0
     for b in backups:
         sz = b.stat().st_size
@@ -2653,27 +2698,14 @@ def add_files_mode(keyfile_path=None):
             candidate = _pack_vault_v3(password, added, keyfile_hash=key_hash, kdf=_get_kdf_params())
             expected, layer = added, 0
         else:
-            merged = {}
-            for payload in (bytes(plaintext), added):
-                with tarfile.open(fileobj=io.BytesIO(payload), mode='r:*') as archive:
-                    for member in _bounded_members(archive):
-                        name = _safe_member_name(member.name)
-                        if not (member.isfile() or member.isdir()) or member.sparse is not None:
-                            raise VaultOperationError('unsupported_archive')
-                        content = archive.extractfile(member).read() if member.isfile() else None
-                        merged[name.casefold()] = (copy.deepcopy(member), content)
-            buffer = io.BytesIO()
-            with tarfile.open(fileobj=buffer, mode='w', format=tarfile.PAX_FORMAT) as archive:
-                for member, content in merged.values():
-                    archive.addfile(member, io.BytesIO(content) if content is not None else None)
-            packed = gzip.compress(buffer.getvalue(), mtime=0)
+            packed = _merge_archives(plaintext, added)
             candidate, expected = replace_unlocked_slot(original, password, key_hash, layer, packed)
         _commit_vault(VAULT_FILE, source, cover, candidate,
                       lambda value: verify_rewrite(value, password, key_hash, layer, expected))
         _ok(f'已添加/合并 {count} 个文件；原件保留，未解锁槽位保留。')
         return True
     except (ValueError, OSError, tarfile.TarError) as exc:
-        _err('合并未完成：' + str(exc) + '；容量不足时请 rebuild 到新副本，原库不变。')
+        _err('合并未完成：' + _merge_failure(exc))
         return False
     finally:
         _secure_zero(plaintext)
@@ -2755,7 +2787,7 @@ def _menu():
         bak = VAULT_FILE.with_suffix(suffix)
         if bak.exists():
             print(_c(f"\n  💡 备份 {bak.name}（{bak.stat().st_size/1024:.1f} KB）仍在磁盘上；"
-                     "确认新库可解密后建议删除。", _GREY))
+                     "请先核对备份中是否还有现库缺少的内容。", _GREY))
 
     choice = input("\n请选择: ").strip()
     if choice == "0":
@@ -3189,6 +3221,39 @@ def _bounded_members(archive, *, max_bytes=None):
     return members
 
 
+def _merge_archives(existing, added):
+    """Validate the final member set before copying any file data into the new archive."""
+    entries = {}
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(existing), mode='r:*') as old, \
+         tarfile.open(fileobj=io.BytesIO(added), mode='r:*') as new:
+        for source in (old, new):
+            for member in _bounded_members(source):
+                name = _safe_member_name(member.name)
+                if not (member.isfile() or member.isdir()) or member.sparse is not None:
+                    raise VaultOperationError('unsupported_archive')
+                entries[name.casefold()] = (source, member)
+        _bounded_members(member for _, member in entries.values())
+        with gzip.GzipFile(fileobj=buffer, mode='wb', mtime=0) as zipped, \
+             tarfile.open(fileobj=zipped, mode='w', format=tarfile.PAX_FORMAT) as output:
+            for source, member in entries.values():
+                if member.isfile():
+                    with source.extractfile(member) as stream:
+                        output.addfile(copy.deepcopy(member), stream)
+                else:
+                    output.addfile(copy.deepcopy(member))
+    return buffer.getvalue()
+
+
+def _merge_failure(exc):
+    if getattr(exc, 'code', None) == 'archive_budget_exceeded':
+        return (f'归档超限。最多 {MAX_ARCHIVE_MEMBERS} 项，解压后总大小不能超过 {MAX_ARCHIVE_BYTES} 字节。'
+                '请减少要合并的内容。')
+    if getattr(exc, 'code', None) == 'slot_capacity_exceeded':
+        return '槽位容量不足，请用 rebuild 创建新副本。'
+    return str(exc)
+
+
 def archive_explicit_inputs(inputs, *, relative_to=None):
     """Pack an exact stable selection; metadata snapshots never leave the process."""
     roots = [_reject_reparse_chain(item) for item in inputs]
@@ -3395,6 +3460,20 @@ def _write_ciphertext_temp(path, suffix, blob):
         raise
 
 
+def _replace_unchanged(staged, path, expected):
+    """A brief Windows reader can deny replacement. Recheck on every attempt."""
+    for attempt in range(5):
+        try:
+            if path.read_bytes() != expected:
+                raise VaultOperationError('vault_changed')
+            os.replace(staged, path)
+            return
+        except OSError as exc:
+            if attempt == 4 or getattr(exc, 'winerror', None) not in (5, 32, 33):
+                raise
+            time.sleep(0.025 * (attempt + 1))
+
+
 def commit_ciphertext(path, original, candidate, verify):
     """One canonical readback/rollback implementation for CLI and local GUI."""
     path = _reject_reparse_chain(path)
@@ -3413,35 +3492,53 @@ def commit_ciphertext(path, original, candidate, verify):
                 if path.read_bytes() != original:
                     raise VaultOperationError('vault_changed')
                 backup = _write_ciphertext_temp(path, '.rollback.enc', original)
-                if backup.read_bytes() != original or path.read_bytes() != original:
+                if backup.read_bytes() != original:
                     raise VaultOperationError('vault_changed')
-                os.replace(pending, path)
+                _replace_unchanged(pending, path, original)
             replaced = True
             current = path.read_bytes()
             if current != candidate:
                 raise VaultOperationError('vault_changed')
             verify(current)
-        except Exception as exc:
+        except BaseException as exc:
+            # A successful rename consumes the staged path, even if an interrupt
+            # arrives before Python can set replaced. A denied rename leaves it.
+            if not replaced and pending is not None and (original is None or backup is not None) and not pending.exists():
+                replaced = True
             if replaced and original is None:
                 try:
                     if path.read_bytes() == candidate:
                         path.unlink()
                 except OSError:
-                    raise VaultOperationError('save_failed', str(path)) from None
+                    if isinstance(exc, Exception):
+                        raise VaultOperationError('save_failed', str(path)) from None
+                    _err(f'未能确认新副本已撤销，请核对：{path}')
             if replaced and original is not None:
+                # Keep the recovery file out of unconditional cleanup until we
+                # have positively read back the original, even on another interrupt.
+                recovery, backup = backup, None
                 try:
-                    # Never roll back over content written by another application.
-                    if path.read_bytes() != candidate:
-                        raise OSError('concurrent target change')
-                    restoration = _write_ciphertext_temp(path, '.restore.enc', original)
-                    os.replace(restoration, path)
-                    if path.read_bytes() != original:
-                        raise OSError('rollback verification failed')
-                except Exception:
-                    recovery = str(backup)
-                    backup = None
-                    raise VaultOperationError('rollback_failed', recovery) from None
-            if isinstance(exc, VaultOperationError):
+                    current = path.read_bytes()
+                    if current != original:
+                        if current != candidate:
+                            raise OSError('concurrent target change')
+                        restoration = _write_ciphertext_temp(path, '.restore.enc', original)
+                        if restoration.read_bytes() != original:
+                            raise OSError('rollback precondition failed')
+                        _replace_unchanged(restoration, path, candidate)
+                        if path.read_bytes() != original:
+                            raise OSError('rollback verification failed')
+                except BaseException as rollback_error:
+                    _err(f'无法确认原库已恢复，完整旧库保留在：{recovery}')
+                    if not isinstance(exc, Exception):
+                        exc.recovery_copy = str(recovery)
+                        raise exc from None
+                    if not isinstance(rollback_error, Exception):
+                        rollback_error.recovery_copy = str(recovery)
+                        raise
+                    raise VaultOperationError('rollback_failed', str(recovery)) from None
+                backup = recovery
+            if not isinstance(exc, Exception) or isinstance(exc, VaultOperationError):
                 raise
             raise VaultOperationError('output_exists' if isinstance(exc, FileExistsError) else 'save_failed') from None
         finally:
@@ -3841,20 +3938,7 @@ def rebuild_mode(output_path, keyfile_path=None, added_inputs=None):
         payload = bytes(first)
         if added_inputs:
             added, _, _ = archive_explicit_inputs(added_inputs)
-            entries = {}
-            for data in (payload, added):
-                with tarfile.open(fileobj=io.BytesIO(data), mode='r:*') as archive:
-                    for member in _bounded_members(archive):
-                        _safe_member_name(member.name)
-                        if not (member.isfile() or member.isdir()) or member.sparse is not None:
-                            raise VaultOperationError('unsupported_archive')
-                        content = archive.extractfile(member).read() if member.isfile() else None
-                        entries[member.name.casefold()] = (copy.deepcopy(member), content)
-            buffer = io.BytesIO()
-            with tarfile.open(fileobj=buffer, mode='w', format=tarfile.PAX_FORMAT) as archive:
-                for member, content in entries.values():
-                    archive.addfile(member, io.BytesIO(content) if content is not None else None)
-            payload = gzip.compress(buffer.getvalue(), mtime=0)
+            payload = _merge_archives(payload, added)
         new_key = _prompt_keyfile_for_encrypt(None)
         new_password = _read_password_twice('新副本中本次内容的密码：', '确认新密码：')
         if not new_password:
@@ -3891,7 +3975,7 @@ def rebuild_mode(output_path, keyfile_path=None, added_inputs=None):
         _ok('新副本已写回验证；原库未替换：' + str(output))
         return True
     except (ValueError, OSError, tarfile.TarError) as exc:
-        _err('新副本未完成：' + str(exc))
+        _err('新副本未完成：' + _merge_failure(exc))
         return False
     finally:
         _secure_zero(first)

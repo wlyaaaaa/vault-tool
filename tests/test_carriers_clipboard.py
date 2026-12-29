@@ -59,11 +59,85 @@ class CarrierTests(test_vault_tool._FlowBase):
         original = self.save(v._pack_vault_v3("real", payload, kdf=KDF))
         v.DECOY_SOURCE_DIR.mkdir()
         (v.DECOY_SOURCE_DIR / "decoy.txt").write_bytes(b"test")
-        self.run_with(v.setup_decoy_mode, ["real", "other", "other"], [])
+        self.run_with(v.setup_decoy_mode, ["real", "other", "other"], ["REPLACE"])
         blob = self.read()
         self.assertEqual(v._decrypt_blob("real", blob), (payload, 1))
         self.assertEqual(v._decrypt_blob("other", blob)[1], 0)
         self.assertEqual((self.tmp / "vault.enc.bak").read_bytes(), original)
+
+    def test_outer_password_alone_does_not_replace_inner_layer(self):
+        original = self.save(self.dual())
+        v.DECOY_SOURCE_DIR.mkdir()
+        (v.DECOY_SOURCE_DIR / "new.txt").write_bytes(b"decoy")
+        for answer in ("", "yes", "COPY"):
+            self.run_with(v.setup_decoy_mode, ["outer"], [answer])
+            self.assertEqual(v.VAULT_FILE.read_bytes(), original)
+            self.assertFalse((self.tmp / "vault.enc.bak").exists())
+        self.run_with(v.setup_decoy_mode, ["outer", "new", "new"], ["REPLACE"])
+        backup = (self.tmp / "vault.enc.bak").read_bytes()
+        self.assertEqual(backup, original)
+        self.assertEqual(v._decrypt_blob("inner", v.split_stego_image(backup)[1])[1], 1)
+        self.assertEqual(v._decrypt_blob("outer", self.read())[1], 1)
+
+    def test_add_and_rebuild_check_final_counts_and_size_before_publication(self):
+        new = self.tmp / "new.txt"
+        new.write_bytes(b"abc")
+        out = self.tmp / "copy.jpg"
+        for items, limit in ((10000, v.MAX_ARCHIVE_BYTES), (1, 4)):
+            old = archive({f"{i}.txt": b"xy" for i in range(items)})
+            original = self.save(v._pack_vault_v3("test", v.reserve_edit_capacity(old), kdf=KDF))
+            with self.subTest(items=items), mock.patch.object(v, "MAX_ARCHIVE_BYTES", limit), \
+                 mock.patch.object(v, "_err") as error:
+                self.run_with(v.add_files_mode, ["test"], ["", str(new), ""])
+                self.run_with(lambda: v.rebuild_mode(out, added_inputs=[new]), ["test", ""], ["COPY"])
+                self.assertEqual(error.call_count, 2)
+                self.assertTrue(all("解压后总大小" in call.args[0] for call in error.call_args_list))
+                self.assertEqual(v.VAULT_FILE.read_bytes(), original)
+                self.assertFalse(out.exists())
+
+    def test_merge_counts_only_winning_case_insensitive_name(self):
+        with mock.patch.multiple(v, MAX_ARCHIVE_MEMBERS=1, MAX_ARCHIVE_BYTES=3):
+            merged = v._merge_archives(archive({"A.txt": b"old"}), archive({"a.txt": b"new"}))
+            with tarfile.open(fileobj=io.BytesIO(merged)) as tar:
+                self.assertEqual(tar.getnames(), ["a.txt"])
+                self.assertEqual(tar.extractfile("a.txt").read(), b"new")
+
+    def test_interrupt_after_image_replacement_restores_or_reports_full_backup(self):
+        original = self.save(self.dual())
+        candidate = self.dual()
+        write = v._write_ciphertext_temp
+        for failure in ("none", "concurrent", "during_restore", "restore_failed", "second_interrupt"):
+            def stage(path, suffix, data):
+                if suffix == ".restore.enc":
+                    if failure == "restore_failed":
+                        raise OSError("synthetic")
+                    if failure == "second_interrupt":
+                        raise SystemExit(1)
+                    if failure == "during_restore":
+                        path.write_bytes(b"other")
+                return write(path, suffix, data)
+
+            def verify(data):
+                self.assertEqual(data, candidate)
+                if checked.call_count == 3:
+                    if failure == "concurrent":
+                        v.VAULT_FILE.write_bytes(b"other")
+                    raise KeyboardInterrupt()
+
+            checked = mock.Mock(side_effect=verify)
+            v.VAULT_FILE.write_bytes(original)
+            with self.subTest(failure=failure), mock.patch.object(v, "_write_ciphertext_temp", stage), \
+                 mock.patch.object(v, "_err") as error, self.assertRaises(KeyboardInterrupt) as raised:
+                v._commit_vault(v.VAULT_FILE, original, self.cover, candidate, checked)
+            if failure == "none":
+                self.assertEqual(v.VAULT_FILE.read_bytes(), original)
+                self.assertEqual(list(self.tmp.iterdir()), [v.VAULT_FILE])
+            else:
+                recovery = self.tmp / raised.exception.recovery_copy
+                self.assertIn(str(recovery), error.call_args.args[0])
+                self.assertEqual(recovery.read_bytes(), original)
+                if failure in ("concurrent", "during_restore"):
+                    self.assertEqual(v.VAULT_FILE.read_bytes(), b"other")
 
     def test_add_rejects_old_format_before_prompts_then_migration_keeps_image(self):
         original = self.save(v._pack_vault("old", b"fixture"))
@@ -110,6 +184,9 @@ class ClipboardTests(unittest.TestCase):
         }.get
         u.SetClipboardData.side_effect = publish
         u.GetClipboardData.side_effect = self.formats.get
+        u.GetClipboardSequenceNumber.return_value = 42
+        u.GetClipboardOwner.return_value = None
+        u.IsClipboardFormatAvailable.side_effect = self.formats.__contains__
         u.EmptyClipboard.side_effect = lambda: self.formats.clear() or True
         for patch in (mock.patch.object(v, "_IS_WINDOWS", True),
                       mock.patch.object(v, "_clipboard_marker", None),
@@ -176,3 +253,65 @@ class ClipboardTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "2"):
                 v._view_in_memory(bytearray(archive({"a.txt": b"test"})))
         self.assertEqual(self.u.SetClipboardData.call_count, 3)
+
+    def test_read_failures_retain_marker_for_retry(self):
+        for dll, name in ((self.u, "GetClipboardData"), (self.k, "GlobalSize"), (self.k, "GlobalLock")):
+            self.assertTrue(v._copy_to_clipboard("test"))
+            marker = v._clipboard_marker
+            with mock.patch.object(dll, name, return_value=0), mock.patch.object(v, "_warn") as warn:
+                self.assertIs(v._clear_owned_clipboard(), False)
+                warn.assert_called_once()
+            self.assertIs(v._clipboard_marker, marker)
+            self.assertIn(13, self.formats)
+            self.assertTrue(v._clear_owned_clipboard())
+            self.assertFalse(self.formats)
+
+    def test_later_copy_or_missing_format_never_requests_delayed_data(self):
+        for change in ("sequence", "owner", "missing"):
+            self.u.GetClipboardSequenceNumber.return_value = 42
+            self.u.GetClipboardOwner.return_value = None
+            self.assertTrue(v._copy_to_clipboard("test"))
+            self.blocks[self.formats[13]].raw = "next\0".encode("utf-16-le")
+            if change == "sequence":
+                self.u.GetClipboardSequenceNumber.return_value = 43
+            elif change == "owner":
+                self.u.GetClipboardOwner.return_value = 4321
+            else:
+                self.formats.pop(100)
+            self.assertTrue(v._clear_owned_clipboard())
+            self.u.GetClipboardData.assert_not_called()
+            self.assertIn(13, self.formats)
+            self.assertIsNone(v._clipboard_marker)
+
+    def test_paste_does_not_prevent_cleanup(self):
+        self.u.CreateWindowExW.return_value = 111
+        self.u.GetClipboardSequenceNumber.side_effect = [42, 43, 43]
+        self.u.GetClipboardOwner.side_effect = [111, None]
+        self.assertTrue(v._copy_to_clipboard("test"))
+        self.assertEqual(self.u.GetClipboardData(13), self.formats[13])
+        self.assertTrue(v._clear_owned_clipboard())
+        self.assertFalse(self.formats)
+
+    def test_new_writer_immediately_after_close_is_not_adopted(self):
+        self.u.GetClipboardSequenceNumber.side_effect = [42, 43, 43]
+        self.u.GetClipboardOwner.return_value = None
+        self.assertTrue(v._copy_to_clipboard("test"))
+        self.assertTrue(v._clear_owned_clipboard())
+        self.u.GetClipboardData.assert_not_called()
+        self.assertIn(13, self.formats)
+
+    def test_busy_panic_warning_survives_last_clear_and_is_flushed(self):
+        self.assertTrue(v._copy_to_clipboard("test"))
+        self.u.OpenClipboard.return_value = False
+        stream = io.StringIO()
+        stream.flush = mock.Mock()
+        with mock.patch.object(v, "_clear_terminal", side_effect=lambda: print("clear")), \
+             mock.patch.object(v, "secure_delete_dir"), mock.patch("builtins.input", return_value=":q"), \
+             mock.patch.object(v, "_pause_or_panic", side_effect=lambda prompt, panic: panic()), \
+             mock.patch.object(v.os, "_exit", side_effect=SystemExit(2)), mock.patch.object(v.time, "sleep"), \
+             contextlib.redirect_stdout(stream), self.assertRaises(SystemExit):
+            v._view_in_memory(bytearray(archive({"fixture.txt": b"test"})))
+        self.assertEqual(self.u.OpenClipboard.call_count, 7)
+        self.assertIn("未能确认剪贴板", stream.getvalue().rsplit("clear", 1)[1])
+        stream.flush.assert_called_once()
+        self.assertIn(13, self.formats)
