@@ -139,6 +139,91 @@ class CarrierTests(test_vault_tool._FlowBase):
                 if failure in ("concurrent", "during_restore"):
                     self.assertEqual(v.VAULT_FILE.read_bytes(), b"other")
 
+    def test_last_moment_writer_is_preserved_on_save_and_rollback_retry(self):
+        replace = v._replace_with_backup
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback):
+                old = self.save(self.dual())
+                new = self.dual()
+                other = v.pack_stego_image(b"other cover", self.dual())
+                incoming = self.tmp / "incoming.jpg"
+                incoming.write_bytes(other)
+                attempts = []
+
+                def contend(staged, path, displaced):
+                    if staged.name.endswith(".restore.enc" if rollback else ".pending.enc"):
+                        attempts.append(displaced)
+                        if len(attempts) == 1:
+                            busy = PermissionError("synthetic sharing violation")
+                            busy.winerror = 32
+                            raise busy
+                        # The expected bytes have already been read on this retry.
+                        incoming.replace(path)
+                    replace(staged, path, displaced)
+
+                verify = mock.Mock(side_effect=[None, None, ValueError("synthetic") if rollback else None])
+                with mock.patch.object(v, "_replace_with_backup", contend), mock.patch.object(v, "_err") as error:
+                    with self.assertRaises(v.VaultOperationError) as caught:
+                        v._commit_vault(v.VAULT_FILE, old, self.cover, new, verify)
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(verify.call_count, 3 if rollback else 2)
+                conflict = attempts[-1]
+                self.assertTrue(conflict.is_absolute())
+                self.assertEqual(caught.exception.conflict_copy, str(conflict))
+                self.assertEqual(conflict.read_bytes(), other)
+                self.assertTrue(any(str(conflict) in call.args[0] for call in error.call_args_list))
+                self.assertEqual(v.VAULT_FILE.read_bytes(), old)
+                self.assertEqual(caught.exception.code, "rollback_failed" if rollback else "vault_changed")
+                if rollback:
+                    self.assertEqual((self.tmp / caught.exception.recovery_copy).read_bytes(), old)
+
+    def test_second_interrupt_during_status_probe_preserves_verified_original(self):
+        original = self.save(self.dual())
+        candidate = self.dual()
+        replace = v._replace_with_backup
+        exists = type(v.VAULT_FILE).exists
+        events = []
+
+        def interrupt_after_replace(staged, path, displaced):
+            replace(staged, path, displaced)
+            events.append("replaced")
+            raise KeyboardInterrupt("first")
+
+        def interrupt_probe(path):
+            if events and path.name.endswith(".pending.enc"):
+                events.append("probe")
+                raise KeyboardInterrupt("second")
+            return exists(path)
+
+        with mock.patch.object(v, "_replace_with_backup", interrupt_after_replace), \
+             mock.patch.object(type(v.VAULT_FILE), "exists", interrupt_probe), mock.patch.object(v, "_err") as error:
+            with self.assertRaisesRegex(KeyboardInterrupt, "first") as caught:
+                v._commit_vault(v.VAULT_FILE, original, self.cover, candidate, lambda data: None)
+        self.assertEqual(events, ["replaced", "probe"])
+        self.assertEqual(v.VAULT_FILE.read_bytes(), v.pack_stego_image(self.cover, candidate))
+        recovery = self.tmp / caught.exception.recovery_copy
+        self.assertEqual(recovery.read_bytes(), original)
+        self.assertIn(str(recovery), error.call_args.args[0])
+
+    def test_partial_system_replace_keeps_both_versions_and_reports_paths(self):
+        original = self.save(self.dual())
+        other = v.pack_stego_image(b"other cover", self.dual())
+
+        def interrupted_move(staged, path, displaced):
+            # ReplaceFileW error 1177: the old name moved, the staged file did not.
+            path.write_bytes(other)
+            path.rename(displaced)
+            failure = OSError("synthetic partial replace")
+            failure.winerror = 1177
+            raise failure
+
+        with mock.patch.object(v, "_replace_with_backup", interrupted_move), mock.patch.object(v, "_err") as error:
+            with self.assertRaises(v.VaultOperationError) as caught:
+                v._commit_vault(v.VAULT_FILE, original, self.cover, self.dual(), lambda data: None)
+        for path, expected in ((caught.exception.recovery_copy, original), (caught.exception.conflict_copy, other)):
+            self.assertEqual((self.tmp / path).read_bytes(), expected)
+            self.assertTrue(any(path in call.args[0] for call in error.call_args_list))
+
     def test_add_rejects_old_format_before_prompts_then_migration_keeps_image(self):
         original = self.save(v._pack_vault("old", b"fixture"))
         self.run_with(v.add_files_mode, [], [])

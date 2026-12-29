@@ -3460,18 +3460,51 @@ def _write_ciphertext_temp(path, suffix, blob):
         raise
 
 
+def _replace_with_backup(staged, path, displaced):
+    """Capture the actual file displaced by this operation, not a prior snapshot."""
+    if sys.platform == 'win32':
+        replace = ctypes.WinDLL('kernel32', use_last_error=True).ReplaceFileW
+        replace.argtypes = [ctypes.c_wchar_p] * 3 + [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+        if not replace(str(path), str(staged), str(displaced), 0, None, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return
+    # Exchange under a separate name: an interrupt must never put the
+    # displaced file under the staging name used by unconditional cleanup.
+    libc = ctypes.CDLL(None, use_errno=True)
+    exchange = libc.renamex_np if sys.platform == 'darwin' else libc.renameat2
+    os.rename(staged, displaced)
+    a, b = os.fsencode(displaced), os.fsencode(path)
+    if sys.platform == 'darwin':
+        result = exchange(a, b, 2)  # RENAME_SWAP
+    else:
+        result = exchange(-100, a, -100, b, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    if result:
+        raise OSError(ctypes.get_errno(), 'cannot exchange vault files')
+
+
 def _replace_unchanged(staged, path, expected):
-    """A brief Windows reader can deny replacement. Recheck on every attempt."""
-    for attempt in range(5):
-        try:
-            if path.read_bytes() != expected:
-                raise VaultOperationError('vault_changed')
-            os.replace(staged, path)
-            return
-        except OSError as exc:
-            if attempt == 4 or getattr(exc, 'winerror', None) not in (5, 32, 33):
-                raise
-            time.sleep(0.025 * (attempt + 1))
+    displaced = path.with_name(path.name + '.recovery.' + secrets.token_hex(12) + '.enc')
+    if displaced.exists():
+        raise VaultOperationError('output_exists')
+    try:
+        for attempt in range(5):
+            try:
+                if path.read_bytes() != expected:
+                    raise VaultOperationError('vault_changed')
+                _replace_with_backup(staged, path, displaced)
+                break
+            except OSError as exc:
+                if attempt == 4 or getattr(exc, 'winerror', None) not in (5, 32, 33) or displaced.exists():
+                    raise
+                time.sleep(0.025 * (attempt + 1))
+        if displaced.read_bytes() != expected:
+            raise VaultOperationError('vault_changed', str(displaced))
+        displaced.unlink()
+    except BaseException as exc:
+        if displaced.exists():
+            exc.conflict_copy = str(displaced)
+            _err(f'替换时的文件版本未通过核对，已保留在：{displaced}')
+        raise
 
 
 def commit_ciphertext(path, original, candidate, verify):
@@ -3479,6 +3512,7 @@ def commit_ciphertext(path, original, candidate, verify):
     path = _reject_reparse_chain(path)
     pending = backup = restoration = None
     replaced = False
+    protect_backup = False
     with _vault_write_lock(path):
         try:
             verify(candidate)
@@ -3494,18 +3528,16 @@ def commit_ciphertext(path, original, candidate, verify):
                 backup = _write_ciphertext_temp(path, '.rollback.enc', original)
                 if backup.read_bytes() != original:
                     raise VaultOperationError('vault_changed')
+                protect_backup = True
                 _replace_unchanged(pending, path, original)
             replaced = True
             current = path.read_bytes()
             if current != candidate:
                 raise VaultOperationError('vault_changed')
             verify(current)
+            protect_backup = False
         except BaseException as exc:
-            # A successful rename consumes the staged path, even if an interrupt
-            # arrives before Python can set replaced. A denied rename leaves it.
-            if not replaced and pending is not None and (original is None or backup is not None) and not pending.exists():
-                replaced = True
-            if replaced and original is None:
+            if original is None and (replaced or (pending is not None and not pending.exists())):
                 try:
                     if path.read_bytes() == candidate:
                         path.unlink()
@@ -3513,14 +3545,13 @@ def commit_ciphertext(path, original, candidate, verify):
                     if isinstance(exc, Exception):
                         raise VaultOperationError('save_failed', str(path)) from None
                     _err(f'未能确认新副本已撤销，请核对：{path}')
-            if replaced and original is not None:
-                # Keep the recovery file out of unconditional cleanup until we
-                # have positively read back the original, even on another interrupt.
-                recovery, backup = backup, None
+            if protect_backup:
                 try:
+                    # Status probes can themselves be interrupted after a rename.
+                    consumed = replaced or not pending.exists()
                     current = path.read_bytes()
                     if current != original:
-                        if current != candidate:
+                        if not consumed or current != candidate:
                             raise OSError('concurrent target change')
                         restoration = _write_ciphertext_temp(path, '.restore.enc', original)
                         if restoration.read_bytes() != original:
@@ -3528,22 +3559,23 @@ def commit_ciphertext(path, original, candidate, verify):
                         _replace_unchanged(restoration, path, candidate)
                         if path.read_bytes() != original:
                             raise OSError('rollback verification failed')
+                    protect_backup = False
                 except BaseException as rollback_error:
-                    _err(f'无法确认原库已恢复，完整旧库保留在：{recovery}')
-                    if not isinstance(exc, Exception):
-                        exc.recovery_copy = str(recovery)
-                        raise exc from None
-                    if not isinstance(rollback_error, Exception):
-                        rollback_error.recovery_copy = str(recovery)
-                        raise
-                    raise VaultOperationError('rollback_failed', str(recovery)) from None
-                backup = recovery
+                    failure = exc if not isinstance(exc, Exception) else rollback_error
+                    if isinstance(failure, Exception):
+                        failure = VaultOperationError('rollback_failed')
+                    failure.recovery_copy = str(backup)
+                    failure.conflict_copy = (getattr(rollback_error, 'conflict_copy', None)
+                                             or getattr(exc, 'conflict_copy', None))
+                    raise failure from None
             if not isinstance(exc, Exception) or isinstance(exc, VaultOperationError):
                 raise
             raise VaultOperationError('output_exists' if isinstance(exc, FileExistsError) else 'save_failed') from None
         finally:
+            if protect_backup:
+                _err(f'无法确认原库已恢复，完整旧库保留在：{backup}')
             residual = []
-            for item in (pending, backup, restoration):
+            for item in (pending, None if protect_backup else backup, restoration):
                 if item is not None:
                     try:
                         item.unlink(missing_ok=True)
